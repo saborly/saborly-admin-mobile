@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:Saborly_admin/services/api_service.dart';
+import 'package:Saborly_admin/services/spain_time.dart';
 import 'package:Saborly_admin/services/firebase_messaging_service.dart';
 import 'package:flutter/material.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
@@ -17,7 +20,30 @@ class OrderDetailsScreen extends StatefulWidget {
   State<OrderDetailsScreen> createState() => _OrderDetailsScreenState();
 }
 
-class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
+class _OrderDetailsScreenState extends State<OrderDetailsScreen> with WidgetsBindingObserver {
+  // Drivers, customers and other staff change orders while this is open.
+  static const Duration _refreshEvery = Duration(seconds: 15);
+  Timer? _refreshTimer;
+  /// A change is being sent: every action button is locked meanwhile.
+  bool _busy = false;
+  int _loadRequest = 0;
+
+  void _refreshQuietly() {
+    if (mounted && !_busy && !_isLoading && _error == null) _loadOrderDetails(silent: true);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refreshQuietly();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _refreshTimer?.cancel();
+    super.dispose();
+  }
+
   Map<String, dynamic>? _orderData;
 
   bool _isLoading = true;
@@ -48,7 +74,10 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
   void initState() {
     super.initState();
 
+    FirebaseMessagingService.stopOrderSound(); // someone is looking at an order
     _loadOrderDetails();
+    WidgetsBinding.instance.addObserver(this);
+    _refreshTimer = Timer.periodic(_refreshEvery, (_) => _refreshQuietly());
   }
 
   // Check if device is tablet
@@ -83,9 +112,11 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
       });
     }
 
+    final request = ++_loadRequest;
     try {
       final orderProvider = Provider.of<OrderProvider>(context, listen: false);
       final orderData = await orderProvider.loadOrderDetails(widget.orderId);
+      if (!mounted || request != _loadRequest) return; // an older answer
       if (orderData != null) {
         setState(() {
           _orderData = orderData;
@@ -129,7 +160,8 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
   }
 
   Future<void> _updateOrderStatus(String newStatus) async {
-    if (_orderData == null) return;
+    if (_orderData == null || _busy) return;
+    setState(() => _busy = true);
 
     try {
       final orderProvider = Provider.of<OrderProvider>(context, listen: false);
@@ -140,17 +172,10 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
         if (newStatus == 'confirmed' || newStatus == 'cancelled') {
           FirebaseMessagingService.stopOrderSound();
         }
-        // Accepting a delivery order can auto-assign a driver server-side —
-        // refetch the full order rather than patching just the status field
-        // locally, so the driver info shows up immediately without the
-        // admin needing to back out and re-open the screen.
-        if (newStatus == 'confirmed' && _isDeliveryOrder) {
-          await _loadOrderDetails(silent: true);
-        } else {
-          setState(() {
-            _orderData!['status'] = newStatus;
-          });
-        }
+        // Refetch: the server may also have assigned a driver or marked
+        // the order paid.
+        if (mounted) setState(() => _orderData!['status'] = newStatus);
+        await _loadOrderDetails(silent: true);
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -159,20 +184,27 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
           ),
         );
       } else {
+        // e.g. the order was cancelled meanwhile: say why and show it as it is
+        final reason = orderProvider.statusError;
+        await _loadOrderDetails(silent: true);
+        if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Failed to update order status'),
+          SnackBar(
+            content: Text(reason ?? 'Failed to update order status'),
             backgroundColor: Colors.red,
           ),
         );
       }
     } catch (e) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('Error updating status: $e'),
           backgroundColor: Colors.red,
         ),
       );
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -247,6 +279,9 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
       _assigningDriver = false;
       if (success) _orderData!['deliveryAgent'] = driver;
     });
+    // assigning again after a failed delivery also puts the order back to "ready"
+    if (success) await _loadOrderDetails(silent: true);
+    if (!mounted) return;
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -389,7 +424,12 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
             ),
             const SizedBox(width: 16),
             Expanded(
-              child: _buildItemsList(context),
+              child: Column(
+                children: [
+                  _buildOrderNotes(context),
+                  _buildItemsList(context),
+                ],
+              ),
             ),
           ],
         ),
@@ -403,6 +443,7 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
     return Column(
       children: [
         _buildCustomerInfo(context),
+        _buildOrderNotes(context),
         _buildItemsList(context),
         _buildPricingDetails(context),
         _buildDriverAssignmentSection(context),
@@ -578,7 +619,9 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
               _buildInfoChip(
                 context,
                 icon: Icons.payment,
-                label: _prettyLabel(_orderData!['paymentMethod']),
+                label: _orderData!['codPaymentType'] != null
+                    ? '${_prettyLabel(_orderData!['paymentMethod'])} · ${_prettyLabel(_orderData!['codPaymentType'])}'
+                    : _prettyLabel(_orderData!['paymentMethod']),
               ),
             ],
           ),
@@ -679,18 +722,20 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
             'Name',
             user is Map
                 ? '${user['firstName'] ?? ''} ${user['lastName'] ?? ''}'.trim()
-                : 'Customer',
+                : '${_orderData!['customerName'] ?? 'Customer'}',
           ),
           SizedBox(height: isTablet ? 16 : 12),
           _buildDetailRow(
             context,
             Icons.phone,
             'Phone',
-            (user is Map ? user['phone'] : _orderData!['customerPhone']) ??
+            // the number given for this order comes before the profile's
+            _orderData!['customerPhone'] ??
+                (user is Map ? user['phone'] : null) ??
                 'N/A',
             isClickable: true,
             onTap: () {
-              final phone = user is Map ? user['phone'] : _orderData!['customerPhone'];
+              final phone = _orderData!['customerPhone'] ?? (user is Map ? user['phone'] : null);
               if (phone != null && phone.toString().trim().isNotEmpty) {
                 _showContactOptions(context, phone.toString());
               }
@@ -950,6 +995,42 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
     );
   }
 
+  /// Notes for the whole order and for the delivery (often allergies).
+  Widget _buildOrderNotes(BuildContext context) {
+    final address = _orderData!['deliveryAddress'];
+    final notes = <String, String>{
+      'Order note': '${_orderData!['specialInstructions'] ?? ''}'.trim(),
+      if (_isDeliveryOrder && address is Map)
+        'Delivery instructions': '${address['instructions'] ?? ''}'.trim(),
+    }..removeWhere((_, text) => text.isEmpty);
+    if (notes.isEmpty) return const SizedBox.shrink();
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFF7E6),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFF59E0B)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (final note in notes.entries)
+            Text(
+              '${note.key}: ${note.value}',
+              style: TextStyle(
+                fontSize: _isTablet(context) ? 16 : 14,
+                fontWeight: FontWeight.bold,
+                color: const Color(0xFF7C2D12),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildOrderItem(BuildContext context, Map<String, dynamic> item) {
     final isTablet = _isTablet(context);
     debugPrint("order item is ${item}");
@@ -1035,6 +1116,18 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
               style: TextStyle(
                 fontSize: isTablet ? 15 : 13,
                 color: const Color(0xFF475569),
+              ),
+            ),
+          ],
+          if (item['selectedAddons'] != null &&
+              (item['selectedAddons'] as List).isNotEmpty) ...[
+            SizedBox(height: isTablet ? 6 : 4),
+            Text(
+              '• Add-ons: ${(item['selectedAddons'] as List).map((e) => e['name'] ?? 'N/A').join(', ')}',
+              style: TextStyle(
+                fontSize: isTablet ? 15 : 13,
+                color: const Color(0xFF475569),
+                fontWeight: FontWeight.bold,
               ),
             ),
           ],
@@ -1193,6 +1286,16 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
+          if (status == 'failed-delivery') ...[
+            Text(
+              'Delivery failed: ${_orderData!['failedDelivery']?['reason'] ?? 'no reason given'}.\n'
+              'To try again, use Change next to the driver above.',
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: AppColors.danger, fontWeight: FontWeight.w700, fontSize: 13),
+            ),
+            SizedBox(height: isTablet ? 16 : 12),
+          ],
+
         // CONFIRMED -> PREPARING
           if (status == 'confirmed') ...[
             _buildActionButton(
@@ -1371,7 +1474,8 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
 
 // Add cancel order method
   Future<void> _cancelOrder(String reason) async {
-    if (_orderData == null) return;
+    if (_orderData == null || _busy) return;
+    setState(() => _busy = true);
 
     try {
       // Call the cancel API
@@ -1381,6 +1485,7 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
       );
 
       FirebaseMessagingService.stopOrderSound();
+      if (!mounted) return;
       setState(() {
         _orderData!['status'] = 'cancelled';
         _orderData!['cancellation'] = {
@@ -1397,12 +1502,16 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
         ),
       );
     } catch (e) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('Error cancelling order: $e'),
           backgroundColor: Colors.red,
         ),
       );
+      await _loadOrderDetails(silent: true);
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -1416,7 +1525,7 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
     final isTablet = _isTablet(context);
 
     return ElevatedButton.icon(
-      onPressed: onPressed,
+      onPressed: _busy ? null : onPressed,
       icon: Icon(icon, size: isTablet ? 24 : 20),
       label: Text(
         label,
@@ -1509,7 +1618,8 @@ class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
     } else if (difference.inHours < 24) {
       return '${difference.inHours}h ago';
     } else {
-      return '${dateTime.day}/${dateTime.month}/${dateTime.year} ${dateTime.hour}:${dateTime.minute.toString().padLeft(2, '0')}';
+      final spain = toSpain(dateTime);
+      return '${spain.day}/${spain.month}/${spain.year} ${spain.hour}:${spain.minute.toString().padLeft(2, '0')}';
     }
   }
 }

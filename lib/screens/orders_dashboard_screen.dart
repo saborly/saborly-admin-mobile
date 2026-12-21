@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 import 'package:Saborly_admin/models/order.dart';
 import 'package:Saborly_admin/screens/order_details_screen.dart';
 import 'package:Saborly_admin/services/order_provider.dart';
+import 'package:Saborly_admin/services/spain_time.dart';
 import 'package:Saborly_admin/services/order_stream_service.dart';
 import 'package:Saborly_admin/widgets/order_notification_overlay.dart';
 import 'package:Saborly_admin/services/firebase_messaging_service.dart';
@@ -20,7 +21,20 @@ class OrdersDashboardScreen extends StatefulWidget {
 }
 
 class _OrdersDashboardScreenState extends State<OrdersDashboardScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  // Push messages can be lost, so also ask the server regularly.
+  static const Duration _refreshEvery = Duration(seconds: 30);
+  Timer? _refreshTimer;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refreshQuietly();
+  }
+
+  void _refreshQuietly() {
+    if (mounted) context.read<OrderProvider>().loadOrders(silent: true);
+  }
+
   OverlayEntry? _overlayEntry;
   StreamSubscription? _orderSubscription;
   late TabController _tabController;
@@ -39,6 +53,9 @@ class _OrdersDashboardScreenState extends State<OrdersDashboardScreen>
     _tabController = TabController(length: _tabs.length, vsync: this);
     _listenToNewOrders();
     _loadOrders();
+    WidgetsBinding.instance.addObserver(this);
+    _refreshTimer = Timer.periodic(_refreshEvery, (_) => _refreshQuietly());
+    _watchedProvider = context.read<OrderProvider>()..addListener(_showNotice);
   }
 
   void _loadOrders() {
@@ -73,7 +90,7 @@ class _OrdersDashboardScreenState extends State<OrdersDashboardScreen>
   }
 
   void _showOrderOverlay(OrderNotification order) {
-    _removeOverlay();
+    _removeOverlay(silence: false); // replacing a banner: keep ringing
     _overlayEntry = OverlayEntry(
       builder: (context) => Positioned(
         top: MediaQuery.of(context).padding.top + 10,
@@ -92,12 +109,25 @@ class _OrdersDashboardScreenState extends State<OrdersDashboardScreen>
     Overlay.of(context).insert(_overlayEntry!);
   }
 
-  void _removeOverlay() {
+  /// `silence` is for when staff acted on the banner.
+  void _removeOverlay({bool silence = true}) {
     if (_overlayEntry != null) {
       _overlayEntry!.remove();
       _overlayEntry = null;
-      FirebaseMessagingService.stopOrderSound();
+      if (silence) FirebaseMessagingService.stopOrderSound();
     }
+  }
+
+  OrderProvider? _watchedProvider;
+
+  // Tells staff when something that should have happened by itself did not.
+  void _showNotice() {
+    final message = _watchedProvider?.notice;
+    if (message == null || !mounted) return;
+    _watchedProvider!.clearNotice();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), duration: const Duration(seconds: 8)),
+    );
   }
 
   void _navigateToOrderDetails(String orderId) {
@@ -111,7 +141,10 @@ class _OrdersDashboardScreenState extends State<OrdersDashboardScreen>
 
   @override
   void dispose() {
-    _removeOverlay();
+    WidgetsBinding.instance.removeObserver(this);
+    _refreshTimer?.cancel();
+    _watchedProvider?.removeListener(_showNotice);
+    _removeOverlay(silence: false);
     _orderSubscription?.cancel();
     _tabController.dispose();
     super.dispose();
@@ -678,7 +711,7 @@ class _OrdersDashboardScreenState extends State<OrdersDashboardScreen>
     final statusColor = AppColors.statusColor(status);
 
     final accentColor = isUrgent ? const Color(0xFFDC2626) : statusColor;
-    final phone = (order['userId'] is Map ? order['userId']['phone'] : order['customerPhone']) as String?;
+    final phone = (order['customerPhone'] ?? (order['userId'] is Map ? order['userId']['phone'] : null)) as String?;
     final customerName = (order['userId'] is Map ? order['userId']['firstName'] : null) ?? 'Customer';
     final branchName = order['branchId'] is Map ? order['branchId']['name'] : order['branchName'];
     final isDelivery = order['deliveryType'] == 'delivery';
@@ -889,6 +922,7 @@ class _OrdersDashboardScreenState extends State<OrdersDashboardScreen>
     if (difference.inMinutes < 1) return 'Now';
     if (difference.inMinutes < 60) return '${difference.inMinutes}m';
     if (difference.inHours < 24) return '${difference.inHours}h';
-    return '${dateTime.day}/${dateTime.month}';
+    final spain = toSpain(dateTime);
+    return '${spain.day}/${spain.month}';
   }
 }

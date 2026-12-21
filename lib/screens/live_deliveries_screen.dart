@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:provider/provider.dart';
+import 'package:Saborly_admin/providers/auth_provider.dart';
 import 'package:Saborly_admin/screens/add_driver_screen.dart';
 import 'package:Saborly_admin/screens/order_details_screen.dart';
 import 'package:Saborly_admin/services/api_service.dart';
@@ -24,6 +25,8 @@ class _LiveDeliveriesScreenState extends State<LiveDeliveriesScreen> {
   GoogleMapController? _mapController;
   String? _selectedOrderId;
   bool _isRefreshing = false;
+  /// The branch and login the live connection was opened with.
+  String? _connectedAs;
 
   @override
   void initState() {
@@ -43,6 +46,7 @@ class _LiveDeliveriesScreenState extends State<LiveDeliveriesScreen> {
     final branchId = ApiService.instance.branchId;
     if (token == null || branchId == null) return;
 
+    _connectedAs = '$branchId|$token';
     final socket = TrackingSocketService.instance;
     socket.connect(token);
     socket.onConnect((_) => socket.joinBranchDashboard(branchId));
@@ -69,6 +73,15 @@ class _LiveDeliveriesScreenState extends State<LiveDeliveriesScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // This tab stays alive, so follow a branch switch or a new login.
+    context.watch<AuthProvider>();
+    final now = '${ApiService.instance.branchId}|${ApiService.instance.authToken}';
+    if (_connectedAs != null && _connectedAs != now && ApiService.instance.authToken != null) {
+      _connectedAs = now;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _init();
+      });
+    }
     final provider = context.watch<OrderProvider>();
     final deliveries = provider.activeDeliveries;
     final liveCount = deliveries.where((o) => (o['deliveryTracking'] as Map?)?['isLive'] == true).length;

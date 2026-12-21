@@ -20,6 +20,7 @@ class OrderRingtoneService : Service() {
 
     private var mediaPlayer: MediaPlayer? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var volumeBefore: Int? = null
     private val stopHandler = Handler(Looper.getMainLooper())
     private val stopRunnable = Runnable { stopRingtoneAndSelf() }
 
@@ -27,14 +28,22 @@ class OrderRingtoneService : Service() {
         const val CHANNEL_ID = "order_alarm_channel"
         const val NOTIFICATION_ID = 9001
         const val ACTION_STOP = "com.saborly.saborly_admin.STOP_RINGTONE"
-        const val RING_DURATION_MS = 20_000L
+        // Rings until someone dismisses or opens it; the limit only stops an
+        // unattended device ringing for ever. Matches ringLimit in Dart.
+        const val RING_DURATION_MS = 5 * 60_000L
 
         fun start(context: Context) {
             val intent = Intent(context, OrderRingtoneService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (e: Exception) {
+                // Android can refuse a start from the background (e.g. a push
+                // delivered at normal priority). The notification still shows.
+                e.printStackTrace()
             }
         }
 
@@ -72,7 +81,8 @@ class OrderRingtoneService : Service() {
         stopHandler.removeCallbacks(stopRunnable)
         stopHandler.postDelayed(stopRunnable, RING_DURATION_MS)
 
-        return START_STICKY
+        // not sticky: a restart by the system would ring again for nothing
+        return START_NOT_STICKY
     }
 
     private fun playRingtone() {
@@ -93,8 +103,11 @@ class OrderRingtoneService : Service() {
                 setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
                 afd.close()
 
-                // Max alarm volume
+                // Max alarm volume while ringing; put back when it stops
                 val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                if (volumeBefore == null) {
+                    volumeBefore = audioManager.getStreamVolume(AudioManager.STREAM_ALARM)
+                }
                 val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
                 audioManager.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0)
 
@@ -121,9 +134,20 @@ class OrderRingtoneService : Service() {
         } catch (_: Exception) {}
     }
 
+    private fun restoreVolume() {
+        val previous = volumeBefore ?: return
+        volumeBefore = null
+        try {
+            (getSystemService(Context.AUDIO_SERVICE) as AudioManager)
+                .setStreamVolume(AudioManager.STREAM_ALARM, previous, 0)
+        } catch (_: SecurityException) {
+        }
+    }
+
     private fun stopRingtoneAndSelf() {
         stopHandler.removeCallbacks(stopRunnable)
         stopRingtone()
+        restoreVolume()
         wakeLock?.apply { if (isHeld) release() }
         wakeLock = null
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -187,6 +211,7 @@ class OrderRingtoneService : Service() {
     override fun onDestroy() {
         stopHandler.removeCallbacks(stopRunnable)
         stopRingtone()
+        restoreVolume()
         wakeLock?.apply { if (isHeld) release() }
         super.onDestroy()
     }

@@ -67,6 +67,9 @@ class CustomFirebaseMessagingService : FlutterFirebaseMessagingService() {
         super.onNewToken(token)
     }
 
+    private fun notificationId(orderId: String?, kind: String): Int =
+        "$kind:${orderId ?: System.currentTimeMillis()}".hashCode()
+
     /// Plain (non-ringing) notification for message types other than
     /// "new_order" — e.g. a driver completing/failing a delivery. Reuses
     /// the same already-registered 'order_channel' as [showNotification].
@@ -90,8 +93,9 @@ class CustomFirebaseMessagingService : FlutterFirebaseMessagingService() {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra("order_id", data["orderId"])
         }
+        val id = notificationId(data["orderId"], "update")
         val pendingIntent = PendingIntent.getActivity(
-            this, 2, intent,
+            this, id, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -105,7 +109,7 @@ class CustomFirebaseMessagingService : FlutterFirebaseMessagingService() {
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .build()
 
-        notificationManager.notify(1003, notification)
+        notificationManager.notify(id, notification)
     }
 
     private fun showNotification(remoteMessage: RemoteMessage) {
@@ -130,8 +134,9 @@ class CustomFirebaseMessagingService : FlutterFirebaseMessagingService() {
             putExtra("notification_type", "new_order")
             putExtra("order_id", data["orderId"])
         }
+        val id = notificationId(data["orderId"], "new")
         val pendingIntent = PendingIntent.getActivity(
-            this, 0, intent,
+            this, id, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -145,6 +150,6 @@ class CustomFirebaseMessagingService : FlutterFirebaseMessagingService() {
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .build()
 
-        notificationManager.notify(1001, notification)
+        notificationManager.notify(id, notification)
     }
 }

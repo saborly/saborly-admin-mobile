@@ -1,6 +1,8 @@
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'dart:math';
 
 class ApiService {
   static final ApiService instance = ApiService._internal();
@@ -44,12 +46,11 @@ class ApiService {
           options.headers['X-Branch-Id'] = _branchId;
         }
 
-        print('🌐 Request: ${options.method} ${options.path}');
+        if (kDebugMode) debugPrint('🌐 Request: ${options.method} ${options.path}');
         return handler.next(options);
       },
       onError: (DioException e, handler) {
-        print('❌ API Error: ${e.response?.statusCode} - ${e.message}');
-        print('❌ Response Data: ${e.response?.data}');
+        if (kDebugMode) debugPrint('❌ API Error: ${e.response?.statusCode} - ${e.message}');
         if (e.response?.statusCode == 401 &&
             !e.requestOptions.path.contains('/auth/logout')) {
           setAuthToken(null);
@@ -179,6 +180,24 @@ class ApiService {
     }
   }
 
+  /// A random id for this installation. Every install used to register as
+  /// 'admin_device', so logging in on a second device silenced the first.
+  Future<String> pushDeviceId() async {
+    final prefs = await SharedPreferences.getInstance();
+    var id = prefs.getString('push_device_id');
+    if (id == null || id.isEmpty) {
+      final random = Random.secure();
+      id = 'admin-${List.generate(16, (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0')).join()}';
+      await prefs.setString('push_device_id', id);
+    }
+    return id;
+  }
+
+  /// Stop the server pushing new orders to this device.
+  Future<void> removeFCMToken() async {
+    await _dio.delete('/auth/fcm-token', data: {'deviceId': await pushDeviceId()});
+  }
+
   // Update FCM Token
   Future<Map<String, dynamic>> updateFCMToken({
     required String fcmToken,
@@ -190,7 +209,7 @@ class ApiService {
         '/auth/fcm-token',
         data: {
           'fcmToken': fcmToken,
-          'deviceId': deviceId ?? 'admin_device',
+          'deviceId': deviceId ?? await pushDeviceId(),
           'platform': platform,
         },
       );
@@ -338,16 +357,17 @@ class ApiService {
     }
   }
 
+  /// Dates are 'YYYY-MM-DD' and mean whole days in Spain.
   Future<Map<String, dynamic>> getOrderStats({
-    DateTime? startDate,
-    DateTime? endDate,
+    String? startDate,
+    String? endDate,
   }) async {
     try {
       final response = await _dio.get(
         '/orders/stats',
         queryParameters: {
-          if (startDate != null) 'startDate': startDate.toIso8601String(),
-          if (endDate != null) 'endDate': endDate.toIso8601String(),
+          if (startDate != null) 'startDate': startDate,
+          if (endDate != null) 'endDate': endDate,
         },
       );
       if (response.data is Map && response.data['stats'] != null) {

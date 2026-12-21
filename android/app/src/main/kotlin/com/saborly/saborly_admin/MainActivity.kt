@@ -50,8 +50,10 @@ class MainActivity : FlutterActivity() {
         val type = intent?.getStringExtra("notification_type") ?: extras?.getString("notification_type")
         val orderId = intent?.getStringExtra("order_id") ?: extras?.getString("order_id")
 
+        // Someone tapped the notification: they have seen it, so stop ringing.
+        // (This used to start the alarm again.)
         if (type == "new_order") {
-            OrderRingtoneService.start(this)
+            OrderRingtoneService.stop(this)
         }
 
         if (!orderId.isNullOrEmpty()) {

@@ -26,6 +26,8 @@ class TrackingSocketService {
       io.OptionBuilder()
           .setTransports(['websocket'])
           .disableAutoConnect()
+          // or the library reuses the old connection and its old login
+          .enableForceNew()
           .setAuth({'token': authToken})
           .build(),
     );

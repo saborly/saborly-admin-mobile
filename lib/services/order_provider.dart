@@ -1,10 +1,11 @@
 // providers/order_provider.dart
-import 'dart:convert';
-
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:Saborly_admin/services/api_service.dart';
+import 'package:Saborly_admin/services/firebase_messaging_service.dart';
+import 'package:Saborly_admin/services/new_order_automation.dart';
 import 'package:Saborly_admin/services/order_print_service.dart';
-import 'package:audioplayers/audioplayers.dart';
+import 'package:Saborly_admin/services/spain_time.dart';
 
 class OrderProvider with ChangeNotifier {
   List<Map<String, dynamic>> _orders = [];
@@ -15,7 +16,47 @@ class OrderProvider with ChangeNotifier {
   
   bool _autoPrintEnabled = true;
   bool _autoAcceptEnabled = false;
-  final AudioPlayer _audioPlayer = AudioPlayer();
+  static const _autoPrintKey = 'auto_print';
+  static const _autoAcceptKey = 'auto_accept';
+  static const _printedKey = 'printed_order_ids';
+
+  OrderProvider() {
+    _restorePreferences();
+  }
+
+  Future<void> _restorePreferences() async {
+    final prefs = await SharedPreferences.getInstance();
+    _autoPrintEnabled = prefs.getBool(_autoPrintKey) ?? _autoPrintEnabled;
+    _autoAcceptEnabled = prefs.getBool(_autoAcceptKey) ?? _autoAcceptEnabled;
+    notifyListeners();
+  }
+
+  /// A message about something that didn't happen automatically; the orders
+  /// screen shows it and then clears it.
+  String? _notice;
+  String? get notice => _notice;
+  void clearNotice() => _notice = null;
+
+  /// The server's reason when the last status change was refused.
+  String? _statusError;
+  String? get statusError => _statusError;
+
+  late final NewOrderAutomation _automation = NewOrderAutomation(
+    fetchOrder: loadOrderDetails,
+    accept: (id) => updateOrderStatus(id, 'confirmed'),
+    printTicket: OrderPrintService.printOrder,
+    printedIds: () async =>
+        (await SharedPreferences.getInstance()).getStringList(_printedKey) ?? const [],
+    savePrintedIds: (ids) async =>
+        (await SharedPreferences.getInstance()).setStringList(_printedKey, ids),
+    report: (message) {
+      _notice = message;
+      notifyListeners();
+    },
+  );
+
+  Future<void> _automate(String orderId) =>
+      _automation.handle(orderId, autoAccept: _autoAcceptEnabled, autoPrint: _autoPrintEnabled);
 
   List<Map<String, dynamic>> get orders => _orders;
 
@@ -30,9 +71,6 @@ class OrderProvider with ChangeNotifier {
   bool get autoAcceptEnabled => _autoAcceptEnabled;
 
   List<Map<String, dynamic>> getOrdersByStatus(String status) {
-    print('Status Counts: ${jsonEncode(statusCounts)}');
-print('Orders by Status: ${jsonEncode(ordersByStatus)}');
-
     return _ordersByStatus[status] ?? [];
   }
 
@@ -43,29 +81,100 @@ print('Orders by Status: ${jsonEncode(ordersByStatus)}');
   void toggleAutoPrint(bool value) {
     _autoPrintEnabled = value;
     notifyListeners();
+    SharedPreferences.getInstance().then((p) => p.setBool(_autoPrintKey, value));
   }
 
   void toggleAutoAccept(bool value) {
     _autoAcceptEnabled = value;
     notifyListeners();
+    SharedPreferences.getInstance().then((p) => p.setBool(_autoAcceptKey, value));
   }
 
-  Future<void> loadOrders({String? status}) async {
-    _isLoading = true;
+  // Pending orders already known to this screen; null until the first load.
+  Set<String>? _knownPending;
+  int? _loadingGeneration;
+  // Raised when the branch or account changes, so slower answers are dropped.
+  int _generation = 0;
+  Map<String, dynamic>? _todayFromServer;
+
+  /// Forget everything about the previous branch or account.
+  void reset() {
+    _generation++;
+    _orders = [];
+    _activeDeliveries = [];
+    _availableDrivers = [];
+    _knownPending = null;
+    _todayFromServer = null;
     _error = null;
+    _isLoading = false;
+    _organizeOrders();
     notifyListeners();
+  }
+
+  /// `silent` is the background refresh: no spinner, keeps the list on errors.
+  Future<void> loadOrders({String? status, bool silent = false}) async {
+    final generation = _generation;
+    if (_loadingGeneration == generation) return;
+    _loadingGeneration = generation;
+    if (!silent) {
+      _isLoading = true;
+      _error = null;
+      notifyListeners();
+    }
 
     try {
-      final data = await ApiService.instance.getOrders(status: status);
-      _orders = List<Map<String, dynamic>>.from(data);
+      final data = await ApiService.instance.getOrders(status: status, limit: 50);
+      final orders = List<Map<String, dynamic>>.from(data);
+      var arrived = <String>{};
+      Map<String, dynamic>? today;
+      if (status == null) {
+        // Older pending orders must never drop off behind newer ones.
+        final pending = List<Map<String, dynamic>>.from(
+            await ApiService.instance.getOrders(status: 'pending', limit: 50));
+        final ids = orders.map((o) => o['_id']).toSet();
+        orders.addAll(pending.where((o) => !ids.contains(o['_id'])));
+
+        final pendingIds = pending.map((o) => '${o['_id']}').toSet();
+        if (generation != _generation) return;
+        arrived = _knownPending == null ? {} : pendingIds.difference(_knownPending!);
+        _knownPending = pendingIds;
+        today = await _fetchTodayStats();
+      }
+      if (generation != _generation) return;
+      _orders = orders;
+      if (status == null) _todayFromServer = today;
       _organizeOrders();
       _error = null;
+      // An order found by this check (its push never arrived) still rings,
+      // and is accepted and printed like any other.
+      if (arrived.isNotEmpty) {
+        FirebaseMessagingService.startOrderSound();
+        for (final id in arrived) {
+          _automate(id);
+        }
+      }
     } catch (e) {
+      if (generation != _generation) return;
       _error = e.toString();
       debugPrint('Error loading orders: $e');
     } finally {
-      _isLoading = false;
-      notifyListeners();
+      if (_loadingGeneration == generation) _loadingGeneration = null;
+      if (generation == _generation) {
+        _isLoading = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  /// Today's totals counted by the server: the list here only holds the newest
+  /// orders, so adding those up came out low on a busy day.
+  Future<Map<String, dynamic>?> _fetchTodayStats() async {
+    try {
+      final today = spainDate(DateTime.now());
+      return await ApiService.instance.getOrderStats(startDate: today, endDate: today);
+    } catch (e) {
+      debugPrint('Could not load today\'s totals: $e');
+      return null;
     }
   }
 
@@ -164,6 +273,7 @@ print('Orders by Status: ${jsonEncode(ordersByStatus)}');
         orderId: orderId,
         status: newStatus,
       );
+      _statusError = null;
 
       final index = _orders.indexWhere((o) => o['_id'] == orderId);
       if (index != -1) {
@@ -175,69 +285,26 @@ print('Orders by Status: ${jsonEncode(ordersByStatus)}');
       return true;
     } catch (e) {
       debugPrint('Error updating order status: $e');
+      _statusError = e.toString();
       return false;
     }
   }
 
-  // Enhanced addNewOrder with proper data handling
+  /// A push said a new order arrived.
   Future<void> addNewOrder(Map<String, dynamic> order) async {
-    debugPrint('📦 Received new order: ${order['orderNumber']}');
-    
-    // Check if order data is complete
-    bool needsFullData = false;
-    
-    if (order['userId'] == null || order['userId'] is! Map) {
-      debugPrint('⚠️ Incomplete userId data in notification');
-      needsFullData = true;
-    }
-    
-    if (order['items'] == null || 
-        (order['items'] is List && (order['items'] as List).isEmpty)) {
-      debugPrint('⚠️ Incomplete items data in notification');
-      needsFullData = true;
-    }
+    final id = '${order['_id'] ?? ''}';
+    if (id.isEmpty) return;
+    final generation = _generation;
+    final full = await loadOrderDetails(id);
+    if (generation != _generation) return;
 
-    // If data is incomplete, fetch full order details
-    Map<String, dynamic> completeOrder = order;
-    if (needsFullData && order['_id'] != null) {
-      debugPrint('🔄 Fetching complete order data...');
-      try {
-        final fullOrder = await ApiService.instance.getOrderDetails(order['_id']);
-        if (fullOrder != null) {
-          completeOrder = fullOrder;
-          debugPrint('✅ Got complete order data');
-        } else {
-          debugPrint('❌ Could not fetch complete order data');
-        }
-      } catch (e) {
-        debugPrint('❌ Error fetching complete order: $e');
-      }
-    }
-
-    _orders.insert(0, completeOrder);
+    _orders.removeWhere((o) => o['_id'] == id);
+    _orders.insert(0, full ?? order);
+    _knownPending?.add(id); // the 30-second check must not ring it again
     _organizeOrders();
     notifyListeners();
 
-    // Play notification sound
-    await _playNotificationSound();
-
-    // Auto-print if enabled
-    if (_autoPrintEnabled) {
-      try {
-        debugPrint('🖨️ Auto-printing order: ${completeOrder['orderNumber']}');
-        await OrderPrintService.printOrder(completeOrder);
-        debugPrint('✅ Auto-printed order: ${completeOrder['orderNumber']}');
-      } catch (e) {
-        debugPrint('❌ Auto-print failed: $e');
-      }
-    }
-
-    // Auto-accept if enabled
-    if (_autoAcceptEnabled && completeOrder['status'] == 'pending') {
-      await Future.delayed(const Duration(seconds: 2));
-      await updateOrderStatus(completeOrder['_id'], 'confirmed');
-      debugPrint('✅ Auto-accepted order: ${completeOrder['orderNumber']}');
-    }
+    await _automate(id);
   }
 
   void _organizeOrders() {
@@ -262,72 +329,30 @@ print('Orders by Status: ${jsonEncode(ordersByStatus)}');
     }
   }
 
-  Future<void> _playNotificationSound() async {
-    try {
-      await _audioPlayer.play(AssetSource('sounds/order_notification.mp3'));
-      await _audioPlayer.setVolume(1.0);
-    } catch (e) {
-      debugPrint('Error playing sound: $e');
-    }
-  }
-
   Map<String, dynamic> getTodayStats() {
-    final now = DateTime.now();
-    final todayStart = DateTime(now.year, now.month, now.day);
-    final todayEnd = DateTime(now.year, now.month, now.day, 23, 59, 59);
-    
+    final today = spainDate(DateTime.now());
+
     final todayOrders = _orders.where((order) {
-      final createdAtStr = order['createdAt'] as String?;
-      if (createdAtStr == null || createdAtStr.isEmpty) return false;
-      
-      try {
-        final orderDate = DateTime.parse(createdAtStr);
-        return orderDate.isAfter(todayStart) && orderDate.isBefore(todayEnd);
-      } catch (e) {
-        debugPrint('Error parsing date: $createdAtStr - $e');
-        return false;
-      }
+      final created = DateTime.tryParse('${order['createdAt']}');
+      return created != null && spainDate(created) == today;
     }).toList();
 
-    double todayRevenue = 0;
-    int completedToday = 0;
-    int pendingCount = 0;
-    int preparingCount = 0;
-    int deliveredCount=0;
-    for (var order in todayOrders) {
-      final status = order['status'] as String?;
-      final total = order['total'];
-      
-      if (status == 'delivered') {
-        completedToday++;
-        if (total != null) {
-          todayRevenue += (total is num) ? total.toDouble() : 0.0;
-        }
-      }
-      
-      if (status == 'pending') {
-        pendingCount++;
-      } else if (status == 'preparing') {
-        preparingCount++;
-      }
-      else if(status=='delivered'){
-        deliveredCount++;
-      }
-    }
+    int countOf(String status) => todayOrders.where((o) => o['status'] == status).length;
+    final delivered = countOf('delivered');
+    final listedRevenue = todayOrders
+        .where((o) => !const ['cancelled', 'refunded', 'failed-delivery'].contains(o['status']))
+        .fold<double>(0, (sum, o) => sum + ((o['total'] is num) ? (o['total'] as num).toDouble() : 0));
+    final server = _todayFromServer;
+    int fromServer(String key, int fallback) => (server?[key] as num?)?.toInt() ?? fallback;
 
     return {
-      'totalOrders': todayOrders.length,
-      'completedOrders': completedToday,
-      'revenue': todayRevenue,
-      'pendingOrders': pendingCount,
-      'preparingOrders': preparingCount,
-      'deliveredCount':deliveredCount,
+      'totalOrders': fromServer('totalOrders', todayOrders.length),
+      'completedOrders': fromServer('completedOrders', delivered),
+      'revenue': (server?['totalRevenue'] as num?)?.toDouble() ?? listedRevenue,
+      'pendingOrders': fromServer('pendingOrders', countOf('pending')),
+      'preparingOrders': countOf('preparing'),
+      'deliveredCount': fromServer('completedOrders', delivered),
     };
   }
 
-  @override
-  void dispose() {
-    _audioPlayer.dispose();
-    super.dispose();
-  }
 }

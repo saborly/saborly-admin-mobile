@@ -2,6 +2,7 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:intl/intl.dart';
+import 'package:Saborly_admin/services/spain_time.dart';
 
 /// Renders a receipt for an 80mm thermal roll printer — a narrow,
 /// single-column, monochrome layout. Deliberately doesn't rely on color for
@@ -12,7 +13,13 @@ class OrderPrintService {
   // Use a text prefix for reliable output across devices.
   static const String _currencySymbol = 'EUR ';
 
-  static Future<void> printOrder(Map<String, dynamic> order) async {
+  /// Opens the print screen (Android offers no way to print without it).
+  /// Returns false if nothing was printed.
+  static Future<bool> printOrder(Map<String, dynamic> order) async {
+    // a ticket without its items would be worse than none
+    if (order['items'] is! List || (order['items'] as List).isEmpty) {
+      throw StateError("the order's items haven't loaded yet");
+    }
     final pdf = pw.Document();
 
     pdf.addPage(
@@ -22,7 +29,8 @@ class OrderPrintService {
       ),
     );
 
-    await Printing.layoutPdf(
+    return Printing.layoutPdf(
+      name: 'Order ${order['orderNumber'] ?? ''}',
       onLayout: (format) async => pdf.save(),
     );
   }
@@ -41,7 +49,7 @@ class OrderPrintService {
     final branchPhone = branch?['phone']?.toString().trim();
     final customerName = _extractCustomerName(order);
     final customerPhone = _extractCustomerPhone(order);
-    final createdAt = DateTime.tryParse(order['createdAt']?.toString() ?? '') ?? DateTime.now();
+    final createdAt = toSpain(DateTime.tryParse(order['createdAt']?.toString() ?? '') ?? DateTime.now());
 
     return pw.Column(
       crossAxisAlignment: pw.CrossAxisAlignment.start,
@@ -146,6 +154,21 @@ class OrderPrintService {
         if (order['codPaymentType'] != null) _buildRow('Cash Type', _prettyLabel(order['codPaymentType'].toString())),
         _buildRow('Status', _prettyLabel(order['paymentStatus']?.toString() ?? 'pending')),
 
+        // Delivery instructions
+        if (order['deliveryType'] == 'delivery' &&
+            order['deliveryAddress'] is Map &&
+            '${order['deliveryAddress']['instructions'] ?? ''}'.trim().isNotEmpty) ...[
+          pw.SizedBox(height: 8),
+          _buildSeparator(),
+          pw.SizedBox(height: 8),
+          _buildSectionTitle('Delivery Instructions'),
+          pw.SizedBox(height: 4),
+          pw.Text(
+            '${order['deliveryAddress']['instructions']}',
+            style: const pw.TextStyle(fontSize: 10),
+          ),
+        ],
+
         // Special Instructions
         if (order['specialInstructions'] != null && order['specialInstructions'].toString().trim().isNotEmpty) ...[
           pw.SizedBox(height: 8),
@@ -171,7 +194,7 @@ class OrderPrintService {
                 pw.Text('Questions about your order? Call $branchPhone', style: const pw.TextStyle(fontSize: 8.5)),
               ],
               pw.SizedBox(height: 6),
-              pw.Text(DateFormat('dd/MM/yyyy HH:mm').format(DateTime.now()), style: const pw.TextStyle(fontSize: 7.5)),
+              pw.Text(DateFormat('dd/MM/yyyy HH:mm').format(toSpain(DateTime.now())), style: const pw.TextStyle(fontSize: 7.5)),
             ],
           ),
         ),
@@ -221,6 +244,9 @@ class OrderPrintService {
   }
 
   static String _extractCustomerPhone(Map<String, dynamic> order) {
+    // the number given for THIS order comes before the profile's
+    final given = order['customerPhone']?.toString().trim();
+    if (given != null && given.isNotEmpty) return given;
     if (order['userId'] is Map) {
       final user = Map<String, dynamic>.from(order['userId']);
       final phone = user['phone']?.toString().trim();
@@ -331,6 +357,15 @@ class OrderPrintService {
             pw.Text(
               '     Extras: ${(item['selectedExtras'] as List).map((e) => e['name']?.toString() ?? '').join(', ')}',
               style: const pw.TextStyle(fontSize: 9),
+            ),
+          ],
+
+          // Add-ons (paid items that must be prepared)
+          if (item['selectedAddons'] != null && (item['selectedAddons'] as List).isNotEmpty) ...[
+            pw.SizedBox(height: 2),
+            pw.Text(
+              '     Add-ons: ${(item['selectedAddons'] as List).map((e) => e['name']?.toString() ?? '').join(', ')}',
+              style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold),
             ),
           ],
 

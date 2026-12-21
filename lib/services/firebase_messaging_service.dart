@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -11,14 +12,19 @@ import 'package:Saborly_admin/firebase_options.dart';
 import 'package:Saborly_admin/main.dart';
 import 'package:Saborly_admin/screens/order_details_screen.dart';
 import 'package:Saborly_admin/services/order_provider.dart';
-import 'package:provider/provider.dart';
+import 'package:provider/provider.dart';
+
+/// Debug builds only.
+void _log(Object? message) {
+  if (kDebugMode) debugPrint('$message');
+}
 
 // CRITICAL: Top-level function for background message handling
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
-  print('📱 Background Message Received');
-  print('📱 Data: ${message.data}');
-  print(
+  _log('📱 Background Message Received');
+  _log('📱 Data: ${message.data}');
+  _log(
       '📱 Notification: ${message.notification?.title} - ${message.notification?.body}');
 
   // Initialize Firebase in background isolate
@@ -70,11 +76,15 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   // If the message already has a notification field, the FCM SDK automatically
   // displayed it — do NOT show another one. Only show for data-only messages.
   if (notification != null) {
-    print('✅ Background: notification shown by FCM SDK, skipping duplicate');
+    _log('✅ Background: notification shown by FCM SDK, skipping duplicate');
     return;
   }
 
   if (data.isEmpty) return;
+
+  // On Android CustomFirebaseMessagingService already shows it; a second one
+  // from here replaced or doubled it.
+  if (defaultTargetPlatform == TargetPlatform.android) return;
 
   final title = data['title'] ??
       data['notificationTitle'] ??
@@ -117,7 +127,7 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     payload: data['orderId']?.toString() ?? 'unknown',
   );
 
-  print('✅ Background: data-only notification displayed');
+  _log('✅ Background: data-only notification displayed');
 }
 
 class FirebaseMessagingService {
@@ -153,7 +163,7 @@ class FirebaseMessagingService {
       provisional: false,
     );
 
-    print('📱 Notification permission status: ${settings.authorizationStatus}');
+    _log('📱 Notification permission status: ${settings.authorizationStatus}');
 
     // Initialize local notifications
     const androidSettings =
@@ -189,7 +199,7 @@ class FirebaseMessagingService {
             AndroidFlutterLocalNotificationsPlugin>()
         ?.createNotificationChannel(androidChannel);
 
-    print('✅ Notification channel created');
+    _log('✅ Notification channel created');
 
     // Handle foreground messages
     FirebaseMessaging.onMessage.listen(_handleForegroundMessage);
@@ -200,16 +210,16 @@ class FirebaseMessagingService {
     // Handle initial message (when app is opened from terminated state)
     _messaging.getInitialMessage().then(_handleInitialMessage);
 
-    print('✅ Firebase Messaging initialized');
+    _log('✅ Firebase Messaging initialized');
   }
 
   static Future<void> _handleForegroundMessage(RemoteMessage message) async {
-    print('📱 FCM Foreground Message Received!');
-    print('📱 Message ID: ${message.messageId}');
-    print('📱 Topic: ${message.from}');
-    print('📱 Data: ${message.data}');
-    print('📱 Notification Title: ${message.notification?.title}');
-    print('📱 Notification Body: ${message.notification?.body}');
+    _log('📱 FCM Foreground Message Received!');
+    _log('📱 Message ID: ${message.messageId}');
+    _log('📱 Topic: ${message.from}');
+    _log('📱 Data: ${message.data}');
+    _log('📱 Notification Title: ${message.notification?.title}');
+    _log('📱 Notification Body: ${message.notification?.body}');
 
     final data = message.data;
     final title = message.notification?.title?.toLowerCase() ?? '';
@@ -231,13 +241,13 @@ class FirebaseMessagingService {
                 data['orderId'] != null));
 
     if (isNewOrder) {
-      print('✅ Processing new order notification');
+      _log('✅ Processing new order notification');
 
       // Play sound
-      await _playOrderSound();
+      await startOrderSound();
 
-      // Show notification
-      await showOrderNotification(message);
+      // Show notification (the looping alarm above is its sound)
+      await showOrderNotification(message, silent: true);
 
       // Trigger order stream update if data is available
       if (data.isNotEmpty) {
@@ -250,38 +260,30 @@ class FirebaseMessagingService {
           
           OrderStreamService.instance
               .addNewOrder(OrderNotification.fromJson(sanitizedData));
-          print('✅ Order added to stream');
+          _log('✅ Order added to stream');
         } catch (e) {
-          print('❌ Error adding order to stream: $e');
+          _log('❌ Error adding order to stream: $e');
         }
       } else {
-        print('⚠️ Data is empty, skipping order stream update');
+        _log('⚠️ Data is empty, skipping order stream update');
       }
     } else {
-      print('ℹ️ Not a new order notification, showing generic notification');
+      _log('ℹ️ Not a new order notification, showing generic notification');
       await showOrderNotification(message);
     }
   }
 
   static Future<void> _handleMessageOpenedApp(RemoteMessage message) async {
-    print('📱 Message opened app from background: ${message.data}');
+    _log('📱 Message opened app from background: ${message.data}');
 
-    // Add to order stream when opened from background
-    if (message.data['type'] == 'new_order') {
-      try {
-        OrderStreamService.instance
-            .addNewOrder(OrderNotification.fromJson(message.data));
-        print('✅ Order added to stream from background tap');
-      } catch (e) {
-        print('❌ Error adding order from background: $e');
-      }
-    }
-
+    // Not fed back in as a "new order": that rang, printed and accepted it a
+    // second time just because someone tapped it. The list reloads instead.
     _navigateToOrder(message.data['orderId']?.toString());
   }
 
   static void _navigateToOrder(String? orderId) {
     if (orderId == null || orderId.isEmpty || orderId == 'unknown') return;
+    stopOrderSound(); // they are looking at it now
 
     // The navigator may not be attached yet right when the app launches from
     // a terminated state, so wait a tick before pushing the route.
@@ -309,30 +311,19 @@ class FirebaseMessagingService {
 
   static Future<void> _handleInitialMessage(RemoteMessage? message) async {
     if (message != null) {
-      print(
+      _log(
           '📱 Initial message (app opened from terminated state): ${message.data}');
-
-      // Add to order stream when opened from terminated state
-      if (message.data['type'] == 'new_order') {
-        try {
-          OrderStreamService.instance
-              .addNewOrder(OrderNotification.fromJson(message.data));
-          print('✅ Order added to stream from terminated state');
-        } catch (e) {
-          print('❌ Error adding order from terminated state: $e');
-        }
-      }
 
       await _handleMessageOpenedApp(message);
     }
   }
 
   static void _onNotificationTap(NotificationResponse response) {
-    print('📱 Notification tapped: ${response.payload}');
+    _log('📱 Notification tapped: ${response.payload}');
     _navigateToOrder(response.payload);
   }
 
-  static Future<void> showOrderNotification(RemoteMessage message) async {
+  static Future<void> showOrderNotification(RemoteMessage message, {bool silent = false}) async {
     final data = message.data;
 
     // Get title and body from notification, then data (dataOnly messages
@@ -353,7 +344,7 @@ class FirebaseMessagingService {
       priority: Priority.high,
       ticker: 'New Order',
       icon: '@mipmap/ic_launcher',
-      playSound: true,
+      playSound: !silent,
       sound: const RawResourceAndroidNotificationSound('order_notification'),
       enableVibration: true,
       enableLights: true,
@@ -382,14 +373,18 @@ class FirebaseMessagingService {
       payload: data['orderId']?.toString() ?? 'unknown',
     );
 
-    print('✅ Notification displayed');
+    _log('✅ Notification displayed');
   }
 
   static const _ringtoneChannel = MethodChannel('com.saborly.saborly_admin/ringtone');
 
-  static Future<void> _playOrderSound() async {
+  /// Rings until someone opens, accepts or dismisses an order. The limit only
+  /// stops an unattended device ringing for ever (20 seconds was easy to miss).
+  static const Duration ringLimit = Duration(minutes: 5);
+
+  static Future<void> startOrderSound() async {
     _soundTimer?.cancel();
-    _soundTimer = Timer(const Duration(seconds: 20), stopOrderSound);
+    _soundTimer = Timer(ringLimit, stopOrderSound);
 
     // Use native loop mode so the clip repeats continuously without
     // depending on the onPlayerComplete event firing each time.
@@ -399,7 +394,7 @@ class FirebaseMessagingService {
       await _audioPlayer.setVolume(1.0);
       await _audioPlayer.play(AssetSource('sounds/order_notification.mp3'));
     } catch (e) {
-      print('❌ Error playing sound: $e');
+      _log('❌ Error playing sound: $e');
     }
   }
 

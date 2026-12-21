@@ -126,6 +126,8 @@ class _BranchCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final auth = context.watch<AuthProvider>();
     final branch = auth.selectedBranch;
+    // The server keeps everyone else on their own branch, whatever they pick.
+    final canSwitch = auth.canSwitchBranch;
 
     return Container(
       decoration: BoxDecoration(
@@ -137,7 +139,7 @@ class _BranchCard extends StatelessWidget {
         color: Colors.transparent,
         child: InkWell(
           borderRadius: BorderRadius.circular(18),
-          onTap: () => _showBranchSwitchSheet(context),
+          onTap: canSwitch ? () => _showBranchSwitchSheet(context) : null,
           child: Padding(
             padding: const EdgeInsets.all(16),
             child: Row(
@@ -163,7 +165,7 @@ class _BranchCard extends StatelessWidget {
                     ],
                   ),
                 ),
-                Container(
+                if (canSwitch) Container(
                   padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                   decoration: BoxDecoration(color: AppColors.chipBackground, borderRadius: BorderRadius.circular(8)),
                   child: Text('Switch', style: GoogleFonts.inter(fontSize: 12.5, fontWeight: FontWeight.w700, color: AppColors.primary)),
@@ -232,8 +234,10 @@ class _BranchOption extends StatelessWidget {
         onTap: () {
           Navigator.pop(context);
           if (!isSelected) {
+            final orders = context.read<OrderProvider>();
             authProvider.setSelectedBranch(branch);
-            context.read<OrderProvider>().loadOrders();
+            orders.reset(); // the old branch's orders, so none of them "arrive"
+            orders.loadOrders();
           }
         },
         child: Container(
@@ -294,7 +298,7 @@ class _PreferencesCard extends StatelessWidget {
           _PreferenceTile(
             icon: Icons.print_rounded,
             title: 'Auto-print orders',
-            subtitle: 'Send new orders straight to the receipt printer',
+            subtitle: 'Opens the print screen for each new order while the app is open',
             value: provider.autoPrintEnabled,
             onChanged: provider.toggleAutoPrint,
           ),

@@ -1,7 +1,14 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:Saborly_admin/services/api_service.dart';
 import 'package:Saborly_admin/models/branch.dart';
+
+/// Debug builds only.
+void _log(Object? message) {
+  if (kDebugMode) debugPrint('$message');
+}
 
 class AuthProvider with ChangeNotifier {
   String? _token;
@@ -23,6 +30,15 @@ class AuthProvider with ChangeNotifier {
   String? get adminEmail => _adminEmail;
   String? get adminRole => _adminRole;
 
+  /// Matches the roles the server lets act in any branch.
+  bool get canSwitchBranch =>
+      const {'admin', 'super_admin', 'superadmin'}.contains(_adminRole?.toLowerCase());
+
+  static const _branchNameKey = 'branch_name';
+
+  Future<void> _rememberBranchName(String name) async =>
+      (await SharedPreferences.getInstance()).setString(_branchNameKey, name);
+
   /// Initials for the account avatar, e.g. "Jane Doe" -> "JD". Falls back to
   /// the email's first letter, then a generic icon-less placeholder.
   String get adminInitials {
@@ -43,8 +59,10 @@ class AuthProvider with ChangeNotifier {
     final branchId = ApiService.instance.branchId;
 
     if (branchId != null) {
-      // We might need to fetch branch details or just store the ID
-      // For now, let's assume we fetch branches on login or initialization
+      // Stay signed in even if the network is slow or down: use what was
+      // saved, then refresh it.
+      final savedName = (await SharedPreferences.getInstance()).getString(_branchNameKey);
+      _selectedBranch ??= Branch(id: branchId, name: savedName ?? 'Your branch');
       await loadBranches();
       if (_branches.isNotEmpty) {
         _selectedBranch = _branches.firstWhere(
@@ -94,7 +112,7 @@ class AuthProvider with ChangeNotifier {
       notifyListeners();
     } catch (e) {
       _error = e.toString();
-      print('Error loading branches: $_error');
+      _log('Error loading branches: $_error');
       notifyListeners();
     }
   }
@@ -102,6 +120,7 @@ class AuthProvider with ChangeNotifier {
   void setSelectedBranch(Branch branch) {
     _selectedBranch = branch;
     ApiService.instance.setBranchId(branch.id);
+    _rememberBranchName(branch.name);
     _updateFCMSubscription();
     notifyListeners();
   }
@@ -125,6 +144,8 @@ class AuthProvider with ChangeNotifier {
         // Find and set the selected branch
         _selectedBranch = _branches.firstWhere((b) => b.id == branchId);
         ApiService.instance.setBranchId(branchId);
+        await _rememberBranchName(_selectedBranch!.name);
+        await loadProfile(); // the role decides whether branches can be switched
 
         // Update FCM Token on backend
         try {
@@ -134,10 +155,10 @@ class AuthProvider with ChangeNotifier {
               fcmToken: fcmToken,
               platform: 'android',
             );
-            print('✅ FCM token registered on backend after login');
+            _log('✅ FCM token registered on backend after login');
           }
         } catch (e) {
-          print('❌ Error registering FCM token after login: $e');
+          _log('❌ Error registering FCM token after login: $e');
         }
 
         await _updateFCMSubscription();
@@ -170,11 +191,27 @@ class AuthProvider with ChangeNotifier {
   }
 
   Future<void> logout() async {
-    if (_selectedBranch != null) {
-      await FirebaseMessaging.instance.unsubscribeFromTopic(
-          'saborly-${_selectedBranch!.name.toLowerCase().replaceAll(' ', '-')}');
+    // A signed-out device must stop receiving orders. Each step is best-effort:
+    // being offline must never leave the app half signed in.
+    try {
+      await ApiService.instance.removeFCMToken();
+    } catch (e) {
+      debugPrint('Could not remove push token from server: $e');
     }
-    await ApiService.instance.logout();
+    try {
+      // Invalidating the token also drops every topic subscription, including
+      // ones made before an app restart. A new one is issued at next login.
+      await FirebaseMessaging.instance.deleteToken();
+    } catch (e) {
+      debugPrint('Could not delete push token: $e');
+    }
+    _lastIdTopic = null;
+    _lastNameTopic = null;
+    try {
+      await ApiService.instance.logout();
+    } catch (e) {
+      debugPrint('Server logout failed: $e');
+    }
     _token = null;
     _selectedBranch = null;
     notifyListeners();
@@ -190,25 +227,25 @@ class AuthProvider with ChangeNotifier {
       // Unsubscribe from previous topics if they exist
       if (_lastIdTopic != null) {
         await FirebaseMessaging.instance.unsubscribeFromTopic(_lastIdTopic!);
-        print('📤 Unsubscribed from FCM topic: $_lastIdTopic');
+        _log('📤 Unsubscribed from FCM topic: $_lastIdTopic');
       }
       if (_lastNameTopic != null) {
         await FirebaseMessaging.instance.unsubscribeFromTopic(_lastNameTopic!);
-        print('📤 Unsubscribed from FCM topic: $_lastNameTopic');
+        _log('📤 Unsubscribed from FCM topic: $_lastNameTopic');
       }
 
       // 1. Subscribe to ID-based topics
       final sanitizedId = _selectedBranch!.id.replaceAll(RegExp(r'[^a-zA-Z0-9-_.~%]'), '');
       _lastIdTopic = 'branch-$sanitizedId';
       await FirebaseMessaging.instance.subscribeToTopic(_lastIdTopic!);
-      print('✅ Subscribed: $_lastIdTopic');
+      _log('✅ Subscribed: $_lastIdTopic');
 
       await FirebaseMessaging.instance.subscribeToTopic(sanitizedId);
-      print('✅ Subscribed: $sanitizedId');
+      _log('✅ Subscribed: $sanitizedId');
 
       final saborlyIdTopic = 'saborly-$sanitizedId';
       await FirebaseMessaging.instance.subscribeToTopic(saborlyIdTopic);
-      print('✅ Subscribed: $saborlyIdTopic');
+      _log('✅ Subscribed: $saborlyIdTopic');
 
       // 2. Subscribe to Name-based topics
       final rawName = _selectedBranch!.name.toLowerCase();
@@ -223,11 +260,11 @@ class AuthProvider with ChangeNotifier {
         // Topic A: saborly-[sanitized-name]
         final topicA = 'saborly-$cleanName';
         await FirebaseMessaging.instance.subscribeToTopic(topicA);
-        print('✅ Subscribed: $topicA');
+        _log('✅ Subscribed: $topicA');
         
         // Topic B: [sanitized-name] (No prefix)
         await FirebaseMessaging.instance.subscribeToTopic(cleanName);
-        print('✅ Subscribed: $cleanName');
+        _log('✅ Subscribed: $cleanName');
 
         // Topic C: If name contains "saborly", also subscribe without it
         if (cleanName.contains('saborly')) {
@@ -239,15 +276,15 @@ class AuthProvider with ChangeNotifier {
           if (strippedName.isNotEmpty) {
             final topicC = 'saborly-$strippedName';
             await FirebaseMessaging.instance.subscribeToTopic(topicC);
-            print('✅ Subscribed: $topicC');
+            _log('✅ Subscribed: $topicC');
             
             await FirebaseMessaging.instance.subscribeToTopic(strippedName);
-            print('✅ Subscribed: $strippedName');
+            _log('✅ Subscribed: $strippedName');
           }
         }
       }
     } catch (e) {
-      print('❌ Failed to subscribe to FCM topics: $e');
+      _log('❌ Failed to subscribe to FCM topics: $e');
     }
   }
 }

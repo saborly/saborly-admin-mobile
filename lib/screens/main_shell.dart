@@ -37,6 +37,7 @@ class _MainShellState extends State<MainShell> {
   void _onAuthChanged() {
     final auth = context.read<AuthProvider>();
     if (!auth.isAuthenticated && mounted) {
+      context.read<OrderProvider>().reset(); // nothing carries over to the next account
       Navigator.of(context).pushAndRemoveUntil(
         MaterialPageRoute(builder: (_) => const AdminLoginScreen()),
         (route) => false,

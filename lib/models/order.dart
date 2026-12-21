@@ -34,8 +34,8 @@ class OrderNotification {
       if (customerName.isEmpty) {
         customerName = 'Unknown Customer';
       }
-    } else if (json['customerName'] != null) {
-      customerName = json['customerName'] as String;
+    } else if ('${json['customerName'] ?? ''}'.trim().isNotEmpty) {
+      customerName = '${json['customerName']}'.trim();
     }
 
     return OrderNotification(

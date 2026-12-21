@@ -85,6 +85,7 @@ class AppColors {
     'completed': Color(0xFF15803D),
     'cancelled': danger,
     'refunded': Color(0xFF6B7280),
+    'failed-delivery': danger,
   };
 
   static Color statusColor(String status) => _statusColors[status.toLowerCase()] ?? textLight;
@@ -115,6 +116,8 @@ class AppColors {
         return 'Cancelled';
       case 'refunded':
         return 'Refunded';
+      case 'failed-delivery':
+        return 'Delivery Failed';
       default:
         return status;
     }

@@ -41,65 +41,26 @@ void main() async {
 }
 
 Future<void> _initializeFCMToken() async {
+  // Listen for rotation first, so it works even if the first getToken() fails.
+  FirebaseMessaging.instance.onTokenRefresh.listen(_uploadFCMToken);
   try {
-    // Get current FCM token
     final fcmToken = await FirebaseMessagingService.getToken();
-    
-    if (fcmToken == null) {
-      print('❌ Failed to get FCM token');
-      return;
-    }
-    
-    print('📱 Current FCM Token: $fcmToken');
-    
-    // Get stored token
-    final prefs = await SharedPreferences.getInstance();
-    final authToken = prefs.getString('auth_token');
-
-    await prefs.setString('fcm_token', fcmToken);
-    
-    // If user is logged in, update token on backend
-    if (authToken != null) {
-      try {
-        print('🔄 User is logged in, updating FCM token on backend...');
-        
-        await ApiService.instance.updateFCMToken(
-          fcmToken: fcmToken,
-          platform: 'android',
-        );
-        
-        print('✅ FCM token saved to backend');
-      } catch (e) {
-        print('❌ Error saving FCM token: $e');
-      }
-    } else {
-      print('ℹ️ User not logged in, token will be saved after login');
-    }
-    
-    // Listen for token refresh
-    FirebaseMessaging.instance.onTokenRefresh.listen((newToken) async {
-      print('🔄 FCM Token refreshed: $newToken');
-      
-      // Save new token locally
-      await prefs.setString('fcm_token', newToken);
-      
-      // Update on backend if logged in
-      final currentAuthToken = prefs.getString('auth_token');
-      if (currentAuthToken != null) {
-        try {
-          await ApiService.instance.updateFCMToken(
-            fcmToken: newToken,
-            platform: 'android',
-          );
-          print('✅ New FCM token updated on backend');
-        } catch (e) {
-          print('❌ Error updating refreshed FCM token: $e');
-        }
-      }
-    });
-    
+    if (fcmToken != null) await _uploadFCMToken(fcmToken);
   } catch (e) {
-    print('❌ Error initializing FCM token: $e');
+    debugPrint('Error initializing FCM token: $e');
+  }
+}
+
+Future<void> _uploadFCMToken(String fcmToken) async {
+  final prefs = await SharedPreferences.getInstance();
+  await prefs.setString('fcm_token', fcmToken);
+  // The login token lives in secure storage (ApiService), not SharedPreferences:
+  // reading the wrong place meant this upload was always skipped.
+  if (ApiService.instance.authToken == null) return; // sent after login
+  try {
+    await ApiService.instance.updateFCMToken(fcmToken: fcmToken, platform: 'android');
+  } catch (e) {
+    debugPrint('Error saving FCM token: $e');
   }
 }
 
